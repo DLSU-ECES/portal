@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>ECES Participant Check-In</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font:16px/1.5 system-ui,sans-serif;background:#f1f3f6;color:#102849}header{padding:18px 24px;background:#102849;color:white;border-bottom:5px solid #f28e2a;font-weight:750;font-size:20px}main{max-width:640px;margin:24px auto;padding:0 16px}article{background:white;border:1px solid #dce1e8;border-radius:16px;padding:20px;border-top:5px solid #f28e2a}h1{font-size:24px;margin:0 0 12px}p{margin:12px 0;color:#40526b}video{width:100%;display:block;background:#102849;border-radius:10px;max-height:58vh}button{font:inherit;font-weight:700;border:0;border-radius:9px;padding:12px 16px;background:#102849;color:white;cursor:pointer}button.secondary{background:#e9edf1;color:#102849}button:disabled{opacity:.5}#status{padding:12px;border-radius:8px;background:#edf2f7;overflow-wrap:anywhere}#status[data-state=success]{background:#def4e6;color:#166135}#status[data-state=warning]{background:#fff3d9;color:#80530e}#status[data-state=error]{background:#ffe4e4;color:#8b2222}#ticket{width:100%;padding:10px;border:1px solid #c9d1d9;border-radius:6px;font:inherit}[hidden]{display:none!important}.controls{display:flex;gap:10px;flex-wrap:wrap;margin:14px 0}
+</style>
+</head>
+<body><header>ECES · Participant Check-In</header><main><article>
+<h1>Scan ticket QR code</h1><p>Allow camera access to scan a ticket. Camera images are processed on this device and are not saved or uploaded.</p>
+<video id="video" autoplay muted playsinline hidden></video><canvas id="canvas" hidden></canvas>
+<div class="controls"><button id="start">Start camera</button><button id="stop" class="secondary" disabled>Stop camera</button></div>
+<p id="status" role="status" aria-live="polite">Preparing scanner…</p>
+<section id="fallback" hidden><label for="ticket">Scanned registration ID</label><input id="ticket" readonly><div class="controls"><button id="copy" class="secondary">Copy registration ID</button><button id="next" class="secondary">Scan next ticket</button></div><p>If automatic check-in is unavailable, paste this ID in the authenticated portal and press Check in.</p></section>
+</article></main><script>
+    // Offline decoder for ECES ticket QR Model 2 v3-L, byte mode, mask 0.
+    // Native BarcodeDetector is preferred; this is the browser-independent fallback.
+    // No camera frame, photo or other QR data leaves the browser; only a valid UUID is sent.
+    const ECES_TICKET_UUID=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
+    const ECES_QR_GF=(()=>{const e=new Uint8Array(512),l=new Uint8Array(256);let x=1;for(let i=0;i<255;i++){e[i]=x;l[x]=i;x<<=1;if(x&256)x^=285;}for(let i=255;i<512;i++)e[i]=e[i-255];return {e,l};})();
+    function ecesQrMul(a,b){return a&&b?ECES_QR_GF.e[ECES_QR_GF.l[a]+ECES_QR_GF.l[b]]:0;}
+    function ecesQrInv(a){return ECES_QR_GF.e[255-ECES_QR_GF.l[a]];}
+    function ecesQrSyndrome(c){return Array.from({length:15},(_,i)=>c.reduce((v,b)=>ecesQrMul(v,ECES_QR_GF.e[i])^b,0));}
+    function ecesQrCorrect(input){
+      const c=Array.from(input),s=ecesQrSyndrome(c);if(s.every(v=>v===0))return c;
+      let C=Array(16).fill(0),B=Array(16).fill(0),L=0,m=1,b=1;C[0]=B[0]=1;
+      for(let n=0;n<15;n++){let d=s[n];for(let i=1;i<=L;i++)d^=ecesQrMul(C[i],s[n-i]);if(!d){m++;continue;}
+        const T=C.slice(),factor=ecesQrMul(d,ecesQrInv(b));for(let i=0;i+m<16;i++)C[i+m]^=ecesQrMul(factor,B[i]);
+        if(2*L<=n){L=n+1-L;B=T;b=d;m=1;}else m++;
+      }
+      if(!L||L>7)return null;const positions=[],zs=[];
+      for(let p=0;p<c.length;p++){const power=c.length-1-p,x=ECES_QR_GF.e[(255-power)%255];let v=C[L];for(let j=L-1;j>=0;j--)v=ecesQrMul(v,x)^C[j];if(!v){positions.push(p);zs.push(ECES_QR_GF.e[power]);}}
+      if(positions.length!==L)return null;
+      const a=Array.from({length:L},(_,i)=>zs.map(z=>i?ECES_QR_GF.e[(ECES_QR_GF.l[z]*i)%255]:1).concat(s[i]));
+      for(let i=0;i<L;i++){let p=i;while(p<L&&!a[p][i])p++;if(p===L)return null;[a[i],a[p]]=[a[p],a[i]];const inv=ecesQrInv(a[i][i]);for(let j=i;j<=L;j++)a[i][j]=ecesQrMul(a[i][j],inv);for(let k=0;k<L;k++)if(k!==i){const f=a[k][i];for(let j=i;j<=L;j++)a[k][j]^=ecesQrMul(f,a[i][j]);}}
+      positions.forEach((p,i)=>c[p]^=a[i][L]);return ecesQrSyndrome(c).every(v=>v===0)?c:null;
+    }
+    function ecesQrPayload(matrix){
+      const n=29,res=Array.from({length:n},()=>Array(n).fill(false)),set=(x,y)=>{if(x>=0&&y>=0&&x<n&&y<n)res[y][x]=true;};
+      for(const [cx,cy] of [[3,3],[25,3],[3,25]])for(let dy=-4;dy<=4;dy++)for(let dx=-4;dx<=4;dx++)set(cx+dx,cy+dy);
+      for(let i=8;i<n-8;i++){set(i,6);set(6,i);}for(let dy=-2;dy<=2;dy++)for(let dx=-2;dx<=2;dx++)set(22+dx,22+dy);
+      for(let i=0;i<=5;i++)set(8,i);set(8,7);set(8,8);set(7,8);for(let i=9;i<15;i++)set(14-i,8);
+      for(let i=0;i<8;i++)set(n-1-i,8);for(let i=8;i<15;i++)set(8,n-15+i);set(8,n-8);
+      const bytes=[];let v=0,count=0,up=true;
+      for(let right=n-1;right>=1;right-=2){if(right===6)right--;for(let i=0;i<n;i++){const y=up?n-1-i:i;for(let j=0;j<2;j++){const x=right-j;if(res[y][x])continue;v=(v<<1)|(matrix[y][x]^((x+y)%2===0?1:0));if(++count===8){bytes.push(v);count=0;v=0;}}}up=!up;}
+      const corrected=ecesQrCorrect(bytes.slice(0,70));if(!corrected)return null;
+      let bit=0;const read=k=>{let r=0;for(let i=0;i<k;i++,bit++)r=(r<<1)|((corrected[bit>>>3]>>>(7-(bit&7)))&1);return r;};
+      if(read(4)!==4||read(8)!==36)return null;let value='';for(let i=0;i<36;i++)value+=String.fromCharCode(read(8));
+      return ECES_TICKET_UUID.test(value)?value.toLowerCase():null;
+    }
+    function ecesQrRatio(c){
+      const total=c.reduce((a,b)=>a+b,0),m=total/7;if(m<1.1||c.some(x=>x<=0))return 0;
+      return [0,1,3,4].every(i=>Math.abs(c[i]-m)<m*.75)&&Math.abs(c[2]-3*m)<m*1.45?m:0;
+    }
+    function ecesQrFinders(bin,w,h){
+      const found=[],at=(x,y)=>x>=0&&x<w&&y>=0&&y<h?bin[y*w+x]:0;
+      function axis(x,y,dx,dy,max){
+        if(!at(x,y))return null;const c=[0,0,1,0,0];let a=1,b=1;
+        while(a<=max&&at(x-a*dx,y-a*dy)){c[2]++;a++;}while(b<=max&&at(x+b*dx,y+b*dy)){c[2]++;b++;}
+        const neg=a,pos=b;while(a<=max&&!at(x-a*dx,y-a*dy)&&x-a*dx>=0&&x-a*dx<w&&y-a*dy>=0&&y-a*dy<h){c[1]++;a++;}
+        while(a<=max&&at(x-a*dx,y-a*dy)){c[0]++;a++;}
+        while(b<=max&&!at(x+b*dx,y+b*dy)&&x+b*dx>=0&&x+b*dx<w&&y+b*dy>=0&&y+b*dy<h){c[3]++;b++;}
+        while(b<=max&&at(x+b*dx,y+b*dy)){c[4]++;b++;}
+        const module=ecesQrRatio(c);if(!module)return null;
+        return {x:x+(pos-neg)*dx/2,y:y+(pos-neg)*dy/2,module};
+      }
+      function record(r){
+        const old=found.find(v=>Math.hypot(v.x-r.x,v.y-r.y)<Math.max(v.module,r.module)*1.8&&Math.abs(v.module-r.module)<Math.max(v.module,r.module)*.75);
+        if(old){const k=old.count+1;old.x=(old.x*old.count+r.x)/k;old.y=(old.y*old.count+r.y)/k;old.module=(old.module*old.count+r.module)/k;old.count=k;}
+        else if(found.length<120)found.push({...r,count:1});
+      }
+      const step=h>640?3:2;
+      for(let y=0;y<h;y+=step){const runs=[];let start=0,color=at(0,y);
+        for(let x=1;x<=w;x++){const v=x<w?at(x,y):1-color;if(v===color)continue;
+          runs.push({start,len:x-start,color});if(runs.length>5)runs.shift();start=x;color=v;
+          if(runs.length!==5||runs[0].color!==1)continue;const size=ecesQrRatio(runs.map(r=>r.len));if(!size)continue;
+          const middle=runs[2],mx=Math.round(middle.start+(middle.len-1)/2),limit=Math.ceil(size*8);
+          const vertical=axis(mx,y,0,1,limit);if(!vertical||Math.abs(vertical.module-size)>size*.9)continue;
+          const horizontal=axis(mx,Math.round(vertical.y),1,0,limit);if(!horizontal)continue;
+          record({x:horizontal.x,y:vertical.y,module:(horizontal.module+vertical.module)/2});
+        }
+      }
+      return found.filter(v=>v.count>=2).sort((a,b)=>b.count-a.count).slice(0,15);
+    }
+    function ecesQrHomography(points){
+      const a=[];for(const [x,y,X,Y] of points){a.push([x,y,1,0,0,0,-x*X,-y*X,X],[0,0,0,x,y,1,-x*Y,-y*Y,Y]);}
+      for(let i=0;i<8;i++){let p=i;for(let j=i+1;j<8;j++)if(Math.abs(a[j][i])>Math.abs(a[p][i]))p=j;if(Math.abs(a[p][i])<1e-9)return null;[a[i],a[p]]=[a[p],a[i]];const d=a[i][i];for(let j=i;j<=8;j++)a[i][j]/=d;for(let k=0;k<8;k++)if(k!==i){const f=a[k][i];for(let j=i;j<=8;j++)a[k][j]-=f*a[i][j];}}
+      const q=a.map(r=>r[8]);return (x,y)=>{const d=q[6]*x+q[7]*y+1;return [(q[0]*x+q[1]*y+q[2])/d,(q[3]*x+q[4]*y+q[5])/d];};
+    }
+    function ecesQrTryTriples(bin,w,h,found){
+      const triples=[],at=(x,y)=>{x=Math.round(x);y=Math.round(y);return x>=0&&x<w&&y>=0&&y<h?bin[y*w+x]:0;};
+      const sample=(map,x,y)=>{let votes=0;for(const [dx,dy] of [[0,0],[-.19,0],[.19,0],[0,.19],[0,-.19]]){const p=map(x+dx,y+dy);votes+=at(p[0],p[1]);}return votes>=3?1:0;};
+      for(let i=0;i<found.length;i++)for(let j=0;j<found.length;j++)for(let k=j+1;k<found.length;k++){
+        if(i===j||i===k)continue;const a=found[i];let b=found[j],c=found[k];const u=[b.x-a.x,b.y-a.y],v=[c.x-a.x,c.y-a.y],du=Math.hypot(...u),dv=Math.hypot(...v);
+        if(du<15||dv<15||du/dv<.55||du/dv>1.8)continue;const dot=Math.abs((u[0]*v[0]+u[1]*v[1])/(du*dv));if(dot>.52)continue;
+        const mu=(a.module+b.module+c.module)/3,ratio=(du+dv)/(44*mu);if(ratio<.6||ratio>1.65)continue;
+        if(u[0]*v[1]-u[1]*v[0]<0)[b,c]=[c,b];triples.push({a,b,c,score:dot*3+Math.abs(Math.log(du/dv))+Math.abs(Math.log(ratio))-.004*(a.count+b.count+c.count)});
+      }
+      triples.sort((a,b)=>a.score-b.score);
+      function read(map){
+        const matrix=Array.from({length:29},(_,y)=>Array.from({length:29},(_,x)=>sample(map,x,y)));
+        // Fast finder quality check before attempting Reed-Solomon correction.
+        let good=0;for(const [cx,cy] of [[3,3],[25,3],[3,25]])for(let dy=-3;dy<=3;dy++)for(let dx=-3;dx<=3;dx++){const d=Math.max(Math.abs(dx),Math.abs(dy));if(matrix[cy+dy][cx+dx]===Number(d!==2))good++;}
+        return good>=115?ecesQrPayload(matrix):null;
+      }
+      for(const {a,b,c} of triples.slice(0,14)){
+        const ux=(b.x-a.x)/22,uy=(b.y-a.y)/22,vx=(c.x-a.x)/22,vy=(c.y-a.y)/22;
+        const affine=(x,y)=>[a.x+(x-3)*ux+(y-3)*vx,a.y+(x-3)*uy+(y-3)*vy];
+        let value=read(affine);if(value)return value;
+        const candidates=[];
+        // Search for the v3 alignment pattern near the affine estimate, then fit perspective.
+        for(let dy=-5;dy<=5;dy+=.5)for(let dx=-5;dx<=5;dx+=.5){let score=0;for(let j=-2;j<=2;j++)for(let i=-2;i<=2;i++){const p=affine(22+dx+i,22+dy+j),expected=Number(Math.max(Math.abs(i),Math.abs(j))!==1);if(at(p[0],p[1])===expected)score++;}
+          if(score>=21)candidates.push({dx,dy,score:score-0.12*Math.hypot(dx,dy)});
+        }
+        candidates.sort((a,b)=>b.score-a.score);
+        for(const q of candidates.slice(0,12)){const p=affine(22+q.dx,22+q.dy),map=ecesQrHomography([[3,3,a.x,a.y],[25,3,b.x,b.y],[3,25,c.x,c.y],[22,22,p[0],p[1]]]);if(map&&(value=read(map)))return value;}
+      }
+      return null;
+    }
+    function ecesDecodeTicketImage(image){
+      const {data,width:w,height:h}=image;if(w<35||h<35||w*h>2000000)return null;
+      const gray=new Uint8Array(w*h),hist=new Uint32Array(256);let sum=0;
+      for(let i=0,j=0;i<gray.length;i++,j+=4){const v=(data[j]*77+data[j+1]*150+data[j+2]*29)>>8;gray[i]=v;hist[v]++;sum+=v;}
+      let weight=0,total=0,best=-1,threshold=127;for(let t=0;t<256;t++){weight+=hist[t];total+=t*hist[t];if(!weight||weight===gray.length)continue;const d=total/weight-(sum-total)/(gray.length-weight),score=weight*(gray.length-weight)*d*d;if(score>best){best=score;threshold=t;}}
+      const bin=new Uint8Array(gray.length);for(let i=0;i<bin.length;i++)bin[i]=gray[i]<=threshold?1:0;
+      let value=ecesQrTryTriples(bin,w,h,ecesQrFinders(bin,w,h));if(value)return value;
+      // Adaptive contrast fallback for dim or unevenly lit screen/photo captures.
+      const stride=w+1,integral=new Float64Array(stride*(h+1));for(let y=0;y<h;y++){let row=0;for(let x=0;x<w;x++){row+=gray[y*w+x];integral[(y+1)*stride+x+1]=integral[y*stride+x+1]+row;}}
+      const radius=Math.max(10,Math.round(Math.min(w,h)/18));
+      for(let y=0;y<h;y++){const a=Math.max(0,y-radius),b=Math.min(h,y+radius+1);for(let x=0;x<w;x++){const l=Math.max(0,x-radius),r=Math.min(w,x+radius+1),mean=(integral[b*stride+r]-integral[a*stride+r]-integral[b*stride+l]+integral[a*stride+l])/((b-a)*(r-l));bin[y*w+x]=gray[y*w+x]<mean-8?1:0;}}
+      return ecesQrTryTriples(bin,w,h,ecesQrFinders(bin,w,h));
+    }
+
+    async function decodeHmrSource(source,max=800){
+      const w=source.videoWidth||source.naturalWidth||source.width,h=source.videoHeight||source.naturalHeight||source.height;if(!w||!h)return null;
+      const scale=Math.min(1,max/Math.max(w,h)),canvas=document.getElementById('canvas');canvas.width=Math.max(1,Math.round(w*scale));canvas.height=Math.max(1,Math.round(h*scale));
+      const cx=canvas.getContext('2d',{willReadFrequently:true});if(!cx)return null;cx.drawImage(source,0,0,canvas.width,canvas.height);
+      if(!hmrNativeUnavailable&&'BarcodeDetector' in window){try{
+        if(!hmrNativeDetector){if(typeof BarcodeDetector.getSupportedFormats==='function'&&!(await BarcodeDetector.getSupportedFormats()).includes('qr_code'))hmrNativeUnavailable=true;else hmrNativeDetector=new BarcodeDetector({formats:['qr_code']});}
+        if(hmrNativeDetector){const matches=await hmrNativeDetector.detect(canvas);const valid=matches.find(m=>ECES_TICKET_UUID.test(String(m.rawValue||'').trim()));if(valid)return valid.rawValue.trim().toLowerCase();}
+      }catch(e){hmrNativeUnavailable=true;}}
+      return ecesDecodeTicketImage(cx.getImageData(0,0,canvas.width,canvas.height));
+    }
+let hmrNativeDetector=null,hmrNativeUnavailable=false;
+const el=id=>document.getElementById(id), video=el('video');
+const params=new URLSearchParams(location.hash.slice(1));
+const channel=params.get('channel')||'', parentOrigin=params.get('parentOrigin')||'';
+let linked=false,stream=null,seq=0,timer=null,ackTimer=null,pending='',last='',empty=0,active=false;
+const partner=window.opener;
+let trusted=false;try{const u=new URL(parentOrigin);trusted=u.origin===parentOrigin&&u.protocol==='https:'&&(/(^|\.)googleusercontent\.com$/.test(u.hostname)||u.hostname==='script.google.com')&&/^[a-f0-9]{32}$/.test(channel)&&!!partner;}catch(e){}
+function tell(type,extra={}){if(trusted)try{partner.postMessage({type,channel,...extra},parentOrigin);}catch(e){}}
+function status(message,state=''){el('status').textContent=message;el('status').dataset.state=state;}
+function stop(message){++seq;active=false;clearTimeout(timer);timer=null;if(stream){stream.getTracks().forEach(t=>t.stop());stream=null;}video.srcObject=null;video.hidden=true;const canvas=el('canvas');canvas.width=canvas.height=1;el('start').disabled=false;el('stop').disabled=true;if(message)status(message);}
+function manual(id,message){clearTimeout(ackTimer);pending='';el('ticket').value=id;el('fallback').hidden=false;stop();status(message,'warning');}
+function send(id){last=id;if(!linked){manual(id,'Ticket scanned. The portal connection is unavailable; copy the ID to check in manually.');return;}pending=id;status('Checking ticket in the portal…');tell('eces-scanner-ticket',{id});ackTimer=setTimeout(()=>manual(id,'Check-in was not confirmed. Copy this ID into the portal to check or retry.'),20000);}
+window.addEventListener('message',e=>{
+ if(!trusted||e.source!==partner||e.origin!==parentOrigin||e.data?.channel!==channel)return;
+ const d=e.data;
+ if(d.type==='eces-scanner-connected'){linked=true;return;}
+ if(d.type==='eces-scanner-close'){stop('The portal closed this scanner.');window.close();return;}
+ if(d.type!=='eces-scanner-result'||!pending||d.id!==pending)return;
+ clearTimeout(ackTimer);const id=pending;pending='';
+ if(d.status==='checked_in')status('Checked in successfully. Scan the next ticket.','success');
+ else if(d.status==='already_checked_in')status('Already checked in. Scan the next ticket.','warning');
+ else if(d.status==='rejected')status('Ticket rejected. Check the selected event and portal message.','error');
+ else manual(id,'Check-in could not be confirmed. Retry using the registration ID in the portal.');
+});
+async function start(){
+ if(active)return;
+ if(pending){status('Waiting for the portal to confirm the preceding ticket.','warning');return;}
+ if(!navigator.mediaDevices?.getUserMedia){status('Camera access requires a secure HTTPS page and a compatible browser.','error');return;}
+ stop();el('fallback').hidden=true;el('ticket').value='';last='';empty=0;
+ const current=++seq;el('start').disabled=true;el('stop').disabled=false;status('Requesting camera permission…');
+ try{const s=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}},audio:false});
+ if(current!==seq){s.getTracks().forEach(t=>t.stop());return;}stream=s;video.srcObject=s;video.hidden=false;await video.play();if(current!==seq)return;active=true;status('Camera ready. Hold the QR code inside the frame.');
+ const frame=async()=>{if(current!==seq||!active)return;if(!pending&&video.readyState>=2){try{const id=await decodeHmrSource(video,720);if(current!==seq||!active)return;if(id){empty=0;if(id!==last)send(id);}else if(++empty>=3)last='';}catch(e){stop('Unable to read the camera. Restart and try again.');return;}}if(current===seq&&active)timer=setTimeout(frame,350);};frame();
+ }catch(e){if(current!==seq)return;stop();status(e.name==='NotAllowedError'||e.name==='SecurityError'?'Camera access was denied or blocked. Allow camera permission in this site’s browser settings, then press Start camera.':e.name==='NotFoundError'?'No camera was found. Connect or enable your camera and retry.':'Could not start the camera. Close other camera apps and retry.','error');}
+}
+el('start').onclick=start;el('stop').onclick=()=>stop('Camera stopped.');
+el('next').onclick=start;
+el('copy').onclick=async()=>{try{await navigator.clipboard.writeText(el('ticket').value);status('ID copied. Paste it into the portal.','success');}catch(e){el('ticket').select();status('Select and copy the ID manually.','warning');}};
+window.addEventListener('pagehide',()=>stop());
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&active)stop('Camera paused. Press Start camera to resume.');});
+if(trusted){tell('eces-scanner-ready');setTimeout(()=>{if(!linked)tell('eces-scanner-ready');},700);}
+start();
+</script></body></html>
